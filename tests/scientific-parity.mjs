@@ -253,6 +253,49 @@ function compareNumericKeys(actual, expected, keys, tolerance = 1e-10, prefix = 
   assert.ok(pool.required_partial_pressure_bar < molecular.required_partial_pressure_bar);
 }
 
+// Molecular CO2 dosing must not be inflated by pH-dependent DIC speciation.
+// This reproduces the 120 mL bottle / 50 mL liquid case used to diagnose the bug.
+{
+  const withPh = calculateRequiredGasAddition({
+    gas_id: "CO2",
+    target_mode: "dissolved",
+    target_dissolved_umol_l: 1517,
+    target_basis: "molecular",
+    bottle_volume_ml: 120,
+    liquid_volume_ml: 50,
+    temperature_c: 20,
+    salinity_g_l_nacl: 0,
+    ph: 7.25,
+    initial_gas_percent: 0,
+    initial_pressure_bar_abs: 1.5,
+    dose_gas_percent: 100,
+    dose_pressure_bar_abs: 1.01325,
+    compressibility_factor: 1
+  });
+
+  const withoutPh = calculateRequiredGasAddition({
+    gas_id: "CO2",
+    target_mode: "dissolved",
+    target_dissolved_umol_l: 1517,
+    target_basis: "molecular",
+    bottle_volume_ml: 120,
+    liquid_volume_ml: 50,
+    temperature_c: 20,
+    salinity_g_l_nacl: 0,
+    ph: null,
+    initial_gas_percent: 0,
+    initial_pressure_bar_abs: 1.5,
+    dose_gas_percent: 100,
+    dose_pressure_bar_abs: 1.01325,
+    compressibility_factor: 1
+  });
+
+  close(withPh.required_dose_mix_volume_mL, withoutPh.required_dose_mix_volume_mL, 1e-12, "CO2 molecular dose pH independence");
+  close(withPh.required_dose_mix_volume_mL, 4.526956941665643, 1e-10, "CO2 molecular dose example");
+  close(withPh.final_molecular_dissolved_mmol, 0.07585, 1e-12, "CO2 molecular dissolved amount in 50 mL");
+  assert.ok(withPh.final_reactive_pool_mmol > withPh.final_molecular_dissolved_mmol);
+}
+
 // A target already reached returns zero addition, not a negative dose.
 {
   const result = calculateRequiredGasAddition({
@@ -536,4 +579,39 @@ console.log("Static JavaScript scientific parity tests passed.");
   close(estimate.central_kla_h, 10, 1e-12, "small bottle 150 rpm kLa");
   close(estimate.low_kla_h, 5, 1e-12, "small bottle low kLa");
   close(estimate.high_kla_h, 15, 1e-12, "small bottle high kLa");
+}
+
+// Gas introduced after an unmeasured baseline, and invalid pH must not poison physical results.
+{
+  const cal = fitCalibrationsFromTable([
+    {gas_id:"CO",calibration_id:"c",gas_percent:1,peak_area:100},
+    {gas_id:"CO2",calibration_id:"d",gas_percent:1,peak_area:100}
+  ]).calibrations;
+  const base = {sample_id:"spike",pressure_bar_abs:1.4,temperature_C:30,bottle_volume_mL:120,liquid_volume_mL:40,headspace_sample_mL:0.1,liquid_sample_mL:0};
+  const input = [
+    {...base,time_h:0,CO:null,CO2:100,pH:null},
+    {...base,time_h:46,CO:50,CO2:100,pH:424},
+    {...base,time_h:47,CO:45,CO2:100,pH:7},
+    {...base,time_h:48,CO:null,CO2:100,pH:7},
+    {...base,time_h:49,CO:40,CO2:100,pH:7}
+  ];
+  const output = applySamplingCorrections(processMeasurementTable(input,cal),input);
+  const co=output.filter(r=>r.gas_id==="CO");
+  assert.match(co[0].QC_status,/SAMPLING_BASELINE_FIRST_GAS_MEASUREMENT/);
+  close(co[0].sampling_corrected_total_mmol,co[0].total_bottle_mmol);
+  close(co[1].sampling_corrected_total_mmol,co[1].total_bottle_mmol+co[0].sampled_total_molecular_mmol);
+  assert.equal(co[2].sampling_corrected_total_mmol,null);
+  assert.match(co[2].QC_status,/SAMPLING_CORRECTION_INCOMPLETE/);
+  const bad=output.find(r=>r.gas_id==="CO2" && r.time_h===46);
+  assert.match(bad.QC_status,/INVALID_PH/);
+  assert.equal(bad.estimated_DIC_mmol,null);
+  assert.ok(Number.isFinite(bad.total_bottle_mmol));
+  const good=output.find(r=>r.gas_id==="CO2" && r.time_h===47);
+  assert.ok(good.estimated_DIC_mmol>good.molecular_dissolved_mmol);
+  input[0].CO="ABSENT";
+  const absent=applySamplingCorrections(processMeasurementTable(input,cal),input).filter(r=>r.gas_id==="CO");
+  assert.equal(absent[0].total_bottle_mmol,0);
+  assert.equal(absent[0].calibration_gas_percent_raw,null);
+  assert.match(absent[0].QC_status,/KNOWN_ABSENT/);
+  assert.doesNotMatch(absent[1].QC_status,/SAMPLING_BASELINE_FIRST_GAS_MEASUREMENT/);
 }

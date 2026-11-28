@@ -169,6 +169,9 @@
             </div>
             <p class="example-note">
               Recognized gas columns: CO, CO2, CH4, O2, H2S, N2O, NO, N2 and C2H6.
+              Enter <code>ABSENT</code> for a gas known to be absent (e.g. before a spike); leave truly unmeasured cells blank.
+              Leading blanks with sampling start a flagged local correction baseline at the first gas measurement.
+              For rates after gas addition, select only post-addition points. pH is optional; the supported speciation range is 0–14. Invalid pH is flagged and speciation omitted.
               <code>liquid_sample_mL</code> and <code>headspace_sample_mL</code> are optional and describe volumes removed after the measurement on that row.
             </p>
           </div>
@@ -1260,6 +1263,7 @@
 
         <p>
           Sampling volumes entered on row <em>i</em> are assumed to be removed after the measurement on that row.
+          Leading unmeasured gas points do not imply zero: correction begins at the first measurement, with a QC warning when prior sampling losses are unknown. Enter ABSENT for confirmed zero inventory. Internal missing sampled measurements still invalidate subsequent cumulative corrections. Gas additions are not subtracted; fit rates within uninterrupted incubation intervals.
           They do not alter the corrected value for row <em>i</em>; they first contribute to the correction at the next time point.
         </p>
 

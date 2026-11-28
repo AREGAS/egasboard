@@ -38,6 +38,11 @@ export const BAR_TO_PA = 100000.0;
 export const ML_TO_M3 = 0.000001;
 export const MOL_TO_MMOL = 1000.0;
 
+export function validSpeciationPh(value) {
+  return value !== null && value !== undefined && String(value).trim() !== "" &&
+    Number.isFinite(Number(value)) && Number(value) >= 0 && Number(value) <= 14;
+}
+
 export function calculateGasState({
   gas_id,
   gas_percent,
@@ -50,6 +55,8 @@ export function calculateGasState({
   compressibility_factor = 1.0
 }) {
   const gasId = String(gas_id).trim().toUpperCase();
+  const invalidPh = ph !== null && ph !== undefined && String(ph).trim() !== "" && !validSpeciationPh(ph);
+  if (!validSpeciationPh(ph)) ph = null;
   const gasPercent = Number(gas_percent);
   const pressureBarAbs = Number(pressure_bar_abs);
   const temperatureC = Number(temperature_c);
@@ -183,7 +190,9 @@ export function calculateGasState({
 
   if ((gasId === "CO2" || gasId === "H2S") &&
       (ph === null || ph === undefined || ph === "")) {
-    warnings.push(`${gasId}: no pH supplied. pH-dependent speciation is not calculated.`);
+    warnings.push(invalidPh
+      ? `${gasId}: invalid pH; supported range is 0–14. Speciation omitted; physical gas calculation retained.`
+      : `${gasId}: no pH supplied. pH-dependent speciation is not calculated.`);
   }
 
   if (salinityResult.warning) warnings.push(salinityResult.warning);
@@ -255,6 +264,10 @@ export function calculateRequiredGasAddition({
   compressibility_factor = 1.0
 }) {
   const gasId = String(gas_id).trim().toUpperCase();
+  if (["CO2", "H2S"].includes(gasId) && ph !== null && ph !== undefined && String(ph).trim() !== "" && !validSpeciationPh(ph)) {
+    throw new Error("pH must be a finite number between 0 and 14 for this speciation model.");
+  }
+  if (!validSpeciationPh(ph)) ph = null;
   const targetMode = String(target_mode || "dissolved").trim().toLowerCase();
   const targetBasis = String(target_basis || "molecular").trim().toLowerCase();
   const bottleVolumeMl = Number(bottle_volume_ml);
@@ -347,13 +360,21 @@ export function calculateRequiredGasAddition({
     compressibility_factor: Z
   });
 
+  // The molecular target is a physical gas target: headspace + molecular
+  // dissolved gas. pH-dependent DIC/total sulfide is only included when the
+  // user explicitly selects the total dissolved pool as the dosing target.
+  const useReactivePoolForDose =
+    targetMode === "dissolved" && targetBasis === "total_pool";
+
   let initialGasDerivedBottleMmol = initialState.total_bottle_mmol;
-  if (gasId === "CO2" && initialState.estimated_DIC_mmol !== null &&
+  if (useReactivePoolForDose && gasId === "CO2" &&
+      initialState.estimated_DIC_mmol !== null &&
       initialState.estimated_DIC_mmol !== undefined) {
     initialGasDerivedBottleMmol =
       initialState.headspace_mmol + initialState.estimated_DIC_mmol;
   }
-  if (gasId === "H2S" && initialState.estimated_total_sulfide_mmol !== null &&
+  if (useReactivePoolForDose && gasId === "H2S" &&
+      initialState.estimated_total_sulfide_mmol !== null &&
       initialState.estimated_total_sulfide_mmol !== undefined) {
     initialGasDerivedBottleMmol =
       initialState.headspace_mmol + initialState.estimated_total_sulfide_mmol;
@@ -371,11 +392,13 @@ export function calculateRequiredGasAddition({
   );
 
   // At equilibrium, target-gas-derived moles are linear with target-gas
-  // partial pressure. For CO2/H2S, the pH-dependent dissolved pool is included
-  // when pH is supplied.
+  // partial pressure. Molecular/headspace targets use the physical gas pool
+  // only. The pH-dependent reactive pool is included only for an explicit
+  // DIC/total-sulfide dissolved target.
+  const dosingReactiveFactor = useReactivePoolForDose ? reactiveFactor : 1.0;
   const gasDerivedCapacityMolPerPa =
     headspaceVolumeM3 / (Z * R * temperatureK) +
-    henryConstant * reactiveFactor * liquidVolumeM3;
+    henryConstant * dosingReactiveFactor * liquidVolumeM3;
 
   if (!(gasDerivedCapacityMolPerPa > 0)) {
     throw new Error("Gas-equilibrium capacity must be larger than zero.");
@@ -405,9 +428,7 @@ export function calculateRequiredGasAddition({
 
     // 1 µmol/L = 0.001 mol/m3.
     const targetDissolvedMolM3 = targetDissolvedUmolL * 0.001;
-    const effectiveHenry = targetBasis === "total_pool"
-      ? henryConstant * reactiveFactor
-      : henryConstant;
+    const effectiveHenry = henryConstant * dosingReactiveFactor;
 
     if (!(effectiveHenry > 0)) {
       throw new Error("Effective Henry solubility must be larger than zero.");
@@ -516,11 +537,8 @@ export function calculateRequiredGasAddition({
     requiredDoseMixMoles * Z * R * temperatureK / dosePressurePa;
   const doseVolumeMl = doseVolumeM3 / ML_TO_M3;
 
-  if (targetMode === "headspace" && ["CO2", "H2S"].includes(gasId) && !speciation) {
-    warnings.push(
-      `${gasId}: headspace-target dosing without pH includes molecular dissolution only; the pH-dependent dissolved pool is not included.`
-    );
-  }
+  // For molecular and headspace targets, pH-dependent speciation is reported
+  // separately but does not inflate the required gas dose.
 
   return {
     gas_id: gasId,

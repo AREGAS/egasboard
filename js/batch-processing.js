@@ -13,7 +13,7 @@ import {
   calculateGasPercent,
   calibrationIsExtrapolated
 } from "./calibration.js";
-import {calculateGasState} from "./calculations.js";
+import {calculateGasState, validSpeciationPh} from "./calculations.js";
 
 export const MEASUREMENT_COLUMNS = [
   "sample_id",
@@ -112,6 +112,9 @@ export function summarizeInputValidation(calibrationRows, measurementRows) {
   const hasHeadspaceSampling = measurementColumns.includes("headspace_sample_mL");
 
   measurementRows.forEach((row, rowIndex) => {
+    if (!valueIsMissing(row.pH) && !validSpeciationPh(row.pH)) {
+      checks.push(["CHECK", `Measurement row ${rowIndex + 2}: invalid pH (${row.pH}); expected 0–14. Speciation will be omitted.`]);
+    }
     const liquidSample = hasLiquidSampling && !valueIsMissing(row.liquid_sample_mL)
       ? Number(row.liquid_sample_mL)
       : 0;
@@ -319,8 +322,10 @@ export function processMeasurementTable(measurementRows, calibrations, compressi
         throw new Error(`No calibration curve was supplied for ${gasId}.`);
       }
 
-      const rawGasPercent = calculateGasPercent(row.peak_area, calibration);
-      const extrapolated = calibrationIsExtrapolated(rawGasPercent, calibration);
+      const knownAbsent = String(row.peak_area).trim().toUpperCase() === "ABSENT";
+      const rawGasPercent = knownAbsent ? 0 : calculateGasPercent(row.peak_area, calibration);
+      const extrapolated = !knownAbsent && calibrationIsExtrapolated(rawGasPercent, calibration);
+      if (knownAbsent) qcFlags.push("KNOWN_ABSENT");
 
       // A linear calibration with a positive intercept can return a small
       // negative concentration for a signal below the zero-calibration
@@ -337,7 +342,7 @@ export function processMeasurementTable(measurementRows, calibrations, compressi
       const salinity = valueIsMissing(row.salinity_g_L_NaCl)
         ? 0.0
         : Number(row.salinity_g_L_NaCl);
-      const ph = valueIsMissing(row.pH) ? null : Number(row.pH);
+      const ph = valueIsMissing(row.pH) ? null : row.pH;
       const liquidSampleMl = valueIsMissing(row.liquid_sample_mL)
         ? 0.0
         : Number(row.liquid_sample_mL);
@@ -361,8 +366,9 @@ export function processMeasurementTable(measurementRows, calibrations, compressi
         throw new Error("headspace_sample_mL cannot exceed the current headspace volume.");
       }
 
-      if ((gasId === "CO2" || gasId === "H2S") && ph === null) {
-        qcFlags.push("MISSING_PH");
+      if (gasId === "CO2" || gasId === "H2S") {
+        if (ph === null) qcFlags.push("MISSING_PH");
+        else if (!validSpeciationPh(ph)) qcFlags.push("INVALID_PH");
       }
 
       const result = calculateGasState({
@@ -392,7 +398,7 @@ export function processMeasurementTable(measurementRows, calibrations, compressi
 
       Object.assign(output, {
         gas_percent: gasPercent,
-        calibration_gas_percent_raw: rawGasPercent,
+        calibration_gas_percent_raw: knownAbsent ? null : rawGasPercent,
         calibration_extrapolated: extrapolated,
         partial_pressure_Pa: result.partial_pressure_Pa,
         henry_Hcp_mol_m3_Pa: result.henry_temperature_corrected,
@@ -441,6 +447,7 @@ export function processMeasurementTable(measurementRows, calibrations, compressi
       }
 
       const warningMessages = [...result.warnings];
+      if (knownAbsent) warningMessages.push("Gas explicitly marked ABSENT; zero inventory assumed, not a calibrated measurement.");
       if (extrapolated) warningMessages.push("Calculated gas % is outside the calibration range.");
       if (clippedToZero) {
         warningMessages.push(
@@ -573,6 +580,8 @@ export function applySamplingCorrections(results, measurementRows) {
       let molecularCorrectionFailureNote = "";
       let cumulativeReactivePoolSampled = 0.0;
       let reactivePoolCorrectionComplete = true;
+      let seenGasRow = false;
+      let leadingSamplingUnknown = false;
 
       for (const sourceRow of rows) {
         const lookupKey = [
@@ -587,6 +596,13 @@ export function applySamplingCorrections(results, measurementRows) {
         const headspaceSampleMl = Number(sourceRow.headspace_sample_mL) || 0.0;
         const samplingOccurs = liquidSampleMl > 0 || headspaceSampleMl > 0;
 
+        // A leading unmeasured interval does not prevent correction of later changes.
+        // It is not assumed to be zero: the corrected inventory has a local baseline.
+        if (!row && !seenGasRow) {
+          if (samplingOccurs) leadingSamplingUnknown = true;
+          continue;
+        }
+        if (row) seenGasRow = true;
         if (!row || row.processing_error) {
           if (samplingOccurs) {
             molecularCorrectionComplete = false;
@@ -612,6 +628,10 @@ export function applySamplingCorrections(results, measurementRows) {
           continue;
         }
 
+        if (leadingSamplingUnknown) {
+          addQcFlag(row, "SAMPLING_BASELINE_FIRST_GAS_MEASUREMENT");
+          addWarning(row, `Sampling correction for ${gasId} starts at its first gas measurement; earlier sampling losses are unknown. Use ABSENT for confirmed zero gas before addition.`);
+        }
         row.sampled_headspace_mmol = null;
         row.sampled_liquid_molecular_mmol = null;
         row.sampled_total_molecular_mmol = null;
@@ -654,7 +674,7 @@ export function applySamplingCorrections(results, measurementRows) {
         row.sampled_total_molecular_mmol = sampledTotalMolecularMmol;
 
         if (gasId === "CO2") {
-          const dicAvailable = !valueIsMissing(row.estimated_DIC_mmol);
+          const dicAvailable = !valueIsMissing(row.estimated_DIC_mmol) && Number.isFinite(Number(row.estimated_DIC_mmol));
 
           row.estimated_total_inorganic_C_bottle_mmol = dicAvailable
             ? Number(row.headspace_mmol) + Number(row.estimated_DIC_mmol)
@@ -695,7 +715,7 @@ export function applySamplingCorrections(results, measurementRows) {
         }
 
         if (gasId === "H2S") {
-          const totalSulfideAvailable = !valueIsMissing(row.estimated_total_sulfide_mmol);
+          const totalSulfideAvailable = !valueIsMissing(row.estimated_total_sulfide_mmol) && Number.isFinite(Number(row.estimated_total_sulfide_mmol));
 
           row.estimated_total_sulfide_bottle_mmol = totalSulfideAvailable
             ? Number(row.headspace_mmol) + Number(row.estimated_total_sulfide_mmol)

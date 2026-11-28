@@ -14,6 +14,8 @@ The calculation is deliberately written as a sequence of visible steps:
 8. Add headspace and dissolved amounts.
 """
 
+import math
+
 from gas_properties import calculate_henry_constant
 from gas_properties import check_temperature_range
 from gas_properties import get_gas_property
@@ -35,6 +37,13 @@ ML_TO_M3 = 0.000001
 MOL_TO_MMOL = 1000.0
 
 
+def valid_speciation_ph(value):
+    try:
+        return math.isfinite(float(value)) and 0 <= float(value) <= 14
+    except (TypeError, ValueError):
+        return False
+
+
 def calculate_gas_state(
     gas_id,
     gas_percent,
@@ -47,6 +56,8 @@ def calculate_gas_state(
     compressibility_factor=1.0,
 ):
     """Calculate one measured bottle state."""
+    invalid_ph = ph is not None and str(ph).strip() != "" and not valid_speciation_ph(ph)
+    ph = float(ph) if valid_speciation_ph(ph) else None
 
     # ==================================================================
     # STEP 0 - CHECK THE INPUTS
@@ -184,7 +195,8 @@ def calculate_gas_state(
     if gas_id in ["CO2", "H2S"] and ph is None:
         warnings.append(
             gas_id
-            + ": no pH supplied. pH-dependent speciation is not calculated."
+            + (": invalid pH; supported range is 0–14. Speciation omitted; physical gas calculation retained."
+               if invalid_ph else ": no pH supplied. pH-dependent speciation is not calculated.")
         )
 
     if salinity_result["warning"] is not None:
@@ -266,6 +278,9 @@ def calculate_required_gas_addition(
     """
 
     gas_id = str(gas_id).strip().upper()
+    if gas_id in ["CO2", "H2S"] and ph is not None and str(ph).strip() != "" and not valid_speciation_ph(ph):
+        raise ValueError("pH must be a finite number between 0 and 14 for this speciation model.")
+    ph = float(ph) if valid_speciation_ph(ph) else None
     target_mode = str(target_mode or "dissolved").strip().lower()
     target_basis = str(target_basis or "molecular").strip().lower()
 
@@ -337,12 +352,27 @@ def calculate_required_gas_addition(
         compressibility_factor=compressibility_factor,
     )
 
+    # Molecular targets are physical gas targets: headspace + molecular
+    # dissolved gas. Include DIC/total sulfide only when explicitly selected
+    # as the dissolved dosing target.
+    use_reactive_pool_for_dose = (
+        target_mode == "dissolved" and target_basis == "total_pool"
+    )
+
     initial_gas_derived_bottle_mmol = initial_state["total_bottle_mmol"]
-    if gas_id == "CO2" and initial_state.get("estimated_DIC_mmol") is not None:
+    if (
+        use_reactive_pool_for_dose
+        and gas_id == "CO2"
+        and initial_state.get("estimated_DIC_mmol") is not None
+    ):
         initial_gas_derived_bottle_mmol = (
             initial_state["headspace_mmol"] + initial_state["estimated_DIC_mmol"]
         )
-    if gas_id == "H2S" and initial_state.get("estimated_total_sulfide_mmol") is not None:
+    if (
+        use_reactive_pool_for_dose
+        and gas_id == "H2S"
+        and initial_state.get("estimated_total_sulfide_mmol") is not None
+    ):
         initial_gas_derived_bottle_mmol = (
             initial_state["headspace_mmol"]
             + initial_state["estimated_total_sulfide_mmol"]
@@ -361,9 +391,10 @@ def calculate_required_gas_addition(
         initial_total_headspace_moles - initial_target_headspace_moles,
     )
 
+    dosing_reactive_factor = reactive_factor if use_reactive_pool_for_dose else 1.0
     gas_derived_capacity_mol_per_pa = (
         headspace_volume_m3 / (compressibility_factor * R * temperature_k)
-        + henry_constant * reactive_factor * liquid_volume_m3
+        + henry_constant * dosing_reactive_factor * liquid_volume_m3
     )
     if gas_derived_capacity_mol_per_pa <= 0:
         raise ValueError("Gas-equilibrium capacity must be larger than zero.")
@@ -391,11 +422,7 @@ def calculate_required_gas_addition(
 
         target_dissolved_value = float(target_dissolved_umol_l)
         target_dissolved_mol_m3 = target_dissolved_value * 0.001
-        effective_henry = (
-            henry_constant * reactive_factor
-            if target_basis == "total_pool"
-            else henry_constant
-        )
+        effective_henry = henry_constant * dosing_reactive_factor
         if effective_henry <= 0:
             raise ValueError("Effective Henry solubility must be larger than zero.")
 
@@ -518,10 +545,8 @@ def calculate_required_gas_addition(
     )
     dose_volume_ml = dose_volume_m3 / ML_TO_M3
 
-    if target_mode == "headspace" and gas_id in ["CO2", "H2S"] and speciation_results is None:
-        warnings.append(
-            f"{gas_id}: headspace-target dosing without pH includes molecular dissolution only; the pH-dependent dissolved pool is not included."
-        )
+    # For molecular and headspace targets, pH-dependent speciation is reported
+    # separately but does not inflate the required gas dose.
 
     return {
         "gas_id": gas_id,

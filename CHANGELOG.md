@@ -1,3 +1,17 @@
+# Unreleased — batch sampling and pH validation
+
+- Start a flagged local sampling baseline at the first measured gas point when earlier sampled points have blank gas cells. Interior missing sampled points still invalidate the cumulative correction.
+- Accept `ABSENT` in gas cells for explicitly known zero inventory.
+- Flag invalid pH outside the supported 0–14 range, omit speciation, and preserve physical gas results; reject invalid pH in reactive-gas dosing.
+- Document that sampling correction does not subtract gas additions; fit rates within uninterrupted incubation windows.
+
+## 2026-10-05 — CO2/H2S molecular dosing clarification and fix
+
+- Fixed gas dosing so pH-dependent DIC/total sulfide does not inflate a molecular dissolved-gas or headspace target.
+- DIC/total sulfide is included in the dose only when that total dissolved pool is explicitly selected as the target.
+- Clarified dissolved concentration units as `µmol/L (µM)` and stated that the amount is automatically scaled to liquid volume.
+- Added a regression test for 1517 µmol/L CO2 in 50 mL liquid (120 mL bottle), which requires about 4.527 mL pure CO2 at 20 °C and 1.01325 bar dosing pressure.
+
 ### Sampling correction below zero
 - Calibration-derived gas concentrations below 0% are now clipped to 0% for physical bottle calculations and longitudinal sampling correction, while the raw fitted value is retained in Extended_data and flagged as `BELOW_ZERO_CLIPPED`.
 - Genuine invalid measurements still stop the cumulative sampling correction and identify the originating measurement row.

@@ -21,7 +21,7 @@ import pandas as pd
 from calibration import calibration_is_extrapolated
 from calibration import calculate_gas_percent
 from calibration import fit_linear_calibration
-from calculations import calculate_gas_state
+from calculations import calculate_gas_state, valid_speciation_ph
 from gas_properties import GAS_PROPERTIES
 
 
@@ -222,6 +222,9 @@ def summarize_input_validation(calibration_table, measurement_table):
             )
 
     for row_index, row in measurement_table.iterrows():
+        ph_value = row.get("pH")
+        if not value_is_missing(ph_value) and not valid_speciation_ph(ph_value):
+            checks.append(("CHECK", f"Measurement row {row_index + 2}: invalid pH ({ph_value}); expected 0–14. Speciation will be omitted."))
         liquid_sample = row.get("liquid_sample_mL", 0.0)
         headspace_sample = row.get("headspace_sample_mL", 0.0)
 
@@ -427,15 +430,11 @@ def process_measurement_table(
             # ----------------------------------------------------------
             # STEP A - Convert peak area to gas percentage
             # ----------------------------------------------------------
-            raw_gas_percent = calculate_gas_percent(
-                row["peak_area"],
-                calibration,
-            )
-
-            extrapolated = calibration_is_extrapolated(
-                raw_gas_percent,
-                calibration,
-            )
+            known_absent = str(row["peak_area"]).strip().upper() == "ABSENT"
+            raw_gas_percent = 0.0 if known_absent else calculate_gas_percent(row["peak_area"], calibration)
+            extrapolated = not known_absent and calibration_is_extrapolated(raw_gas_percent, calibration)
+            if known_absent:
+                qc_flags.append("KNOWN_ABSENT")
 
             # A linear calibration with a positive intercept can return a
             # small negative concentration for a signal below the blank/zero
@@ -465,7 +464,7 @@ def process_measurement_table(
             if value_is_missing(row["pH"]):
                 ph = None
             else:
-                ph = float(row["pH"])
+                ph = row["pH"]
 
             if value_is_missing(row["liquid_sample_mL"]):
                 liquid_sample_ml = 0.0
@@ -492,8 +491,11 @@ def process_measurement_table(
                     "headspace_sample_mL cannot exceed the current headspace volume."
                 )
 
-            if gas_id in ["CO2", "H2S"] and ph is None:
-                qc_flags.append("MISSING_PH")
+            if gas_id in ["CO2", "H2S"]:
+                if ph is None:
+                    qc_flags.append("MISSING_PH")
+                elif not valid_speciation_ph(ph):
+                    qc_flags.append("INVALID_PH")
 
             # ----------------------------------------------------------
             # STEP D - Calculate the bottle state
@@ -524,7 +526,7 @@ def process_measurement_table(
             # STEP E - Store the main physical results
             # ----------------------------------------------------------
             output_row["gas_percent"] = gas_percent
-            output_row["calibration_gas_percent_raw"] = raw_gas_percent
+            output_row["calibration_gas_percent_raw"] = None if known_absent else raw_gas_percent
             output_row["calibration_extrapolated"] = extrapolated
             output_row["partial_pressure_Pa"] = result["partial_pressure_Pa"]
             output_row["henry_Hcp_mol_m3_Pa"] = result[
@@ -605,6 +607,8 @@ def process_measurement_table(
                     )
 
             warning_messages = list(result["warnings"])
+            if known_absent:
+                warning_messages.append("Gas explicitly marked ABSENT; zero inventory assumed, not a calibrated measurement.")
 
             if extrapolated:
                 warning_messages.append(
@@ -867,6 +871,8 @@ def apply_sampling_corrections(results_table, measurement_table):
             molecular_failure_note = ""
             cumulative_reactive = 0.0
             reactive_complete = True
+            seen_gas_row = False
+            leading_sampling_unknown = False
 
             for _, source_row in source_rows.iterrows():
                 excel_row = int(source_row["_excel_row"])
@@ -884,6 +890,9 @@ def apply_sampling_corrections(results_table, measurement_table):
                 matching_indices = corrected.index[row_mask].tolist()
 
                 if len(matching_indices) == 0:
+                    if not seen_gas_row:
+                        leading_sampling_unknown = leading_sampling_unknown or sampling_occurs
+                        continue
                     if sampling_occurs:
                         molecular_complete = False
                         molecular_failure_note = (
@@ -895,6 +904,7 @@ def apply_sampling_corrections(results_table, measurement_table):
                             reactive_complete = False
                     continue
 
+                seen_gas_row = True
                 row_index = matching_indices[0]
                 row = corrected.loc[row_index].copy()
 
@@ -916,6 +926,11 @@ def apply_sampling_corrections(results_table, measurement_table):
                         if gas_id in ["CO2", "H2S"]:
                             reactive_complete = False
                     continue
+
+                if leading_sampling_unknown:
+                    corrected.at[row_index, "QC_status"] = _add_qc_flag(row, "SAMPLING_BASELINE_FIRST_GAS_MEASUREMENT")
+                    corrected.at[row_index, "warnings"] = _add_warning(row, f"Sampling correction for {gas_id} starts at its first gas measurement; earlier sampling losses are unknown. Use ABSENT for confirmed zero gas before addition.")
+                    row = corrected.loc[row_index].copy()
 
                 corrected.at[row_index, "cumulative_sampled_molecular_mmol"] = (
                     cumulative_molecular if molecular_complete else None
